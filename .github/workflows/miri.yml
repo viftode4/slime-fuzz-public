@@ -1,0 +1,57 @@
+name: miri
+# Run Miri on a crates.io crate version (or a git repo) off the shared host.
+# Private repo: results may be undisclosed UB, so never move this to a public repo.
+on:
+  workflow_dispatch:
+    inputs:
+      crates: {description: "space-separated name@version list from crates.io (e.g. 'kiddo@6.3.2 rug@1.30.0')", required: true}
+      miriflags: {default: "-Zmiri-disable-isolation"}
+      args: {description: "extra args to cargo miri test (e.g. '--lib' or a test filter)", default: ""}
+      minutes: {default: "40"}
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs: {list: "${{ steps.m.outputs.list }}"}
+    steps:
+      - id: m
+        run: echo "list=$(echo '${{ inputs.crates }}' | tr ' ' '\n' | grep . | jq -R . | jq -cs .)" >> "$GITHUB_OUTPUT"
+  miri:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy: {fail-fast: false, max-parallel: 10, matrix: {crate: "${{ fromJSON(needs.plan.outputs.list) }}"}}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: runner}
+      - run: |
+          rustup toolchain install nightly --profile minimal -c miri,rust-src
+          cargo +nightly miri setup
+      - run: |
+          c='${{ matrix.crate }}'; n=${c%@*}; v=${c#*@}
+          curl -sfL "https://static.crates.io/crates/$n/$n-$v.crate" | tar xz
+          mv "$n-$v" t
+          # Optional generated harness: harness/NAME@VER.rs in this repo becomes tests/h6_gen.rs
+          if [ -f "runner/harness/$c.rs" ]; then
+            mkdir -p t/tests; cp "runner/harness/$c.rs" t/tests/h6_gen.rs
+            printf '\n[[test]]\nname = "h6_gen"\npath = "tests/h6_gen.rs"\n' >> t/Cargo.toml
+            echo "HARNESS=1" >> "$GITHUB_ENV"
+          fi
+      - run: |
+          set +e; cd t
+          export RUSTFLAGS='--cap-lints=warn'
+          # Safety checks written as debug_assert! vanish in release builds; test as release does (sonora-simd case).
+          export CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false CARGO_PROFILE_TEST_DEBUG_ASSERTIONS=false
+          # Generated harnesses arrive uncompiled (host is overloaded): prune failing test fns here, no model.
+          if [ -n "$HARNESS" ]; then
+            for k in 1 2 3 4; do
+              cargo +nightly test --no-run --test h6_gen > ../build$k.txt 2>&1 && break
+              python3 ../runner/tools/prune.py tests/h6_gen.rs ../build$k.txt || { echo "nocompile=1" >> ../out.txt; grep -A6 '^error' ../build$k.txt | head -60 > ../build-err.txt; break; }
+            done
+            cp tests/h6_gen.rs ../harness-final.rs
+          fi
+          MIRIFLAGS='${{ inputs.miriflags }}' timeout ${{ inputs.minutes }}m cargo +nightly miri test $( [ -n "$HARNESS" ] && echo '--test h6_gen --no-fail-fast' ) ${{ inputs.args }} > ../out.txt 2>&1; echo "exit=$?" >> ../out.txt
+          ub=$(grep -c 'error: Undefined Behavior' ../out.txt); echo "ub=$ub" | tee -a ../out.txt
+          grep -B2 -A25 'Undefined Behavior' ../out.txt | head -150 > ../ub.txt || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: "miri-${{ matrix.crate }}", path: "out.txt\nub.txt\nbuild-err.txt\nharness-final.rs"}
